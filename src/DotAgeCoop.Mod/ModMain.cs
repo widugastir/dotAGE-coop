@@ -44,7 +44,7 @@ namespace DotAgeCoop
             Instance = this;
             try
             {
-                LoggerInstance.Msg("DotAgeCoop 0.1.179 - force NewCreature defs + RandomTerrain cells");
+                LoggerInstance.Msg("DotAgeCoop 0.1.179 - unofficial automatic session sync 3 (daytime repairs)");
                 SaveInstanceConfig.EnsureLoaded();
                 SaveInstanceConfig.LogStatus(LoggerInstance);
 
@@ -155,6 +155,7 @@ namespace DotAgeCoop
                     Autopilot.DrawOverlay();
                 DotAgeCoop.Hooks.MemoryCheat.DrawHint();
                 DotAgeCoop.Hooks.ResearchCheat.DrawCheatButton();
+                GameSync?.DrawPlacementNotice();
                 Overlay.Draw();
             }
             catch (Exception ex)

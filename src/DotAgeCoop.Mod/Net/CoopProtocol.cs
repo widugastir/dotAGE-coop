@@ -42,6 +42,9 @@ namespace DotAgeCoop.Net
         FoodSnapshot = 75,
 
         FoodBanIntent = 76,
+        BuildingPlaceRejected = 77,
+        BuildingFingerprint = 78,
+        DialoguePresence = 79,
         CursorUpdate = 80,
         PipOrderIntent = 81,
         PipOrderApplied = 82,
@@ -90,6 +93,8 @@ namespace DotAgeCoop.Net
         EventPhaseAck = 121,
 
         EventInput = 122,
+
+        DaytimeSnapshot = 123,
     }
 
     public static class EventCommitPhase
@@ -163,6 +168,7 @@ namespace DotAgeCoop.Net
         public int BuildingDefId;
         public int TargetCreatureUid;
         public int[] WorkerUids;
+        public int ActionBuildingDefId;
 
         public int ExchangeId;
     }
@@ -1398,6 +1404,9 @@ namespace DotAgeCoop.Net
             for (int i = 0; i < workers.Length; i++)
                 bw.Write(workers[i]);
             bw.Write(data.ExchangeId);
+            // Optional tail. Older readers stop at ExchangeId.
+            if (data.ActionBuildingDefId != 0)
+                bw.Write(data.ActionBuildingDefId);
             bw.Flush();
             return ms.ToArray();
         }
@@ -1483,6 +1492,8 @@ namespace DotAgeCoop.Net
 
                 if (ms.Position + 4 <= ms.Length)
                     data.ExchangeId = br.ReadInt32();
+                if (ms.Position + 4 <= ms.Length)
+                    data.ActionBuildingDefId = br.ReadInt32();
                 return true;
             }
             catch

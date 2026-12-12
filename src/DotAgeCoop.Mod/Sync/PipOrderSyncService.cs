@@ -11,7 +11,7 @@ using UnityEngine;
 namespace DotAgeCoop.Sync
 {
 
-    public sealed class PipOrderSyncService
+    public sealed partial class PipOrderSyncService
     {
         private static readonly MethodInfo ActOnWhileWipMethod =
             AccessTools.Method(typeof(Building), "ActOnWhileWIP");
@@ -75,6 +75,7 @@ namespace DotAgeCoop.Sync
         public void Tick()
         {
 
+            TickDaytime();
             if (_hasPendingRetry && Time.unscaledTime <= _pendingRetryUntil)
             {
                 Building building;
@@ -249,6 +250,8 @@ namespace DotAgeCoop.Sync
                         continue;
                     }
 
+                    if (!ApplyActionTarget(building, data))
+                        continue;
                     WorkAction action = (WorkAction)data.WorkAction;
                     if (action == WorkAction.NONE)
                         action = WorkAction.Use;
@@ -586,6 +589,7 @@ namespace DotAgeCoop.Sync
 
         public void OnReturnedToMain()
         {
+            _nextDaytimeCheck = _ignoreDaytimeUntil = 0f;
             _applyingRemote = false;
             _pendingWorkBuilding = null;
             _pendingWorkBuildings.Clear();
@@ -666,7 +670,7 @@ namespace DotAgeCoop.Sync
                 intent.Flags |= PipOrderFlags.Rollback;
                 RememberClientPendingContext(intent, cancel: true);
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 _log.Msg("[PipOrder] Client intent " + action +
                          " @ " + intent.TerrainI + "," + intent.TerrainJ +
                          " CANCEL (click)");
@@ -710,7 +714,7 @@ namespace DotAgeCoop.Sync
 
                 RememberClientPendingContext(intent, cancel);
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 if (intent.TargetKind == PipOrderTargetKind.Creature)
                 {
                     _log.Msg("[PipOrder] Client intent " + (WorkAction)intent.WorkAction +
@@ -760,7 +764,7 @@ namespace DotAgeCoop.Sync
 
             intent.Flags |= wantOn ? PipOrderFlags.WantActivate : PipOrderFlags.WantDeactivate;
             intent.WorkerUids = new int[0];
-            _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+            SendWorkIntent(intent);
             _log.Msg("[PipOrder] Client want " + (wantOn ? "ACTIVATE" : "DEACTIVATE") +
                      " (built) @ " + intent.TerrainI + "," + intent.TerrainJ);
             return false;
@@ -785,7 +789,7 @@ namespace DotAgeCoop.Sync
             intent.Flags |= PipOrderFlags.WantExchange;
             intent.WorkerUids = new int[0];
             intent.ExchangeId = absoluteExchangeId;
-            _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+            SendWorkIntent(intent);
             if (absoluteExchangeId >= 0)
             {
                 _log.Msg("[PipOrder] Client want EXCHANGE set=" + absoluteExchangeId +
@@ -856,7 +860,7 @@ namespace DotAgeCoop.Sync
 
             intent.Flags |= wantOn ? PipOrderFlags.WantActivate : PipOrderFlags.WantDeactivate;
             intent.WorkerUids = new int[0];
-            _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+            SendWorkIntent(intent);
             _log.Msg("[PipOrder] Client want " + (wantOn ? "ACTIVATE" : "DEACTIVATE") +
                      " (wip) @ " + intent.TerrainI + "," + intent.TerrainJ);
             return false;
@@ -999,7 +1003,7 @@ namespace DotAgeCoop.Sync
                 else
                     intent.WorkerUids = new int[0];
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 _log.Msg("[PipOrder] Client force-assign intent " + action +
                          " uid=" + (prechosenWorker != null ? prechosenWorker.UID : 0) +
                          " @ " + intent.TerrainI + "," + intent.TerrainJ);
@@ -1043,7 +1047,7 @@ namespace DotAgeCoop.Sync
                 else
                     intent.WorkerUids = new int[0];
 
-                _session.SendToHost(CoopMessageType.PipOrderIntent, CoopProtocol.PackPipOrder(intent));
+                SendWorkIntent(intent);
                 _log.Msg("[PipOrder] Client DirectAddWorker intent " + action +
                          " uid=" + (prechosenWorker != null ? prechosenWorker.UID : 0) +
                          " @ " + intent.TerrainI + "," + intent.TerrainJ);
@@ -1268,6 +1272,9 @@ namespace DotAgeCoop.Sync
         {
             switch (type)
             {
+                case CoopMessageType.DaytimeSnapshot:
+                    ApplyDaytime(payload);
+                    break;
                 case CoopMessageType.PipOrderIntent:
                     if (_session.IsHost)
                         HandleIntent(remote, payload);
@@ -1613,6 +1620,14 @@ namespace DotAgeCoop.Sync
                     return;
                 }
 
+                if (data.ActionBuildingDefId != 0 && !rollback)
+                {
+                    // An upgrade preview hides the real target under a temporary building.
+                    var handler = Game.I?.BuildingPlacementHandler;
+                    var cell = handler?.planningTerrain?.cell;
+                    if (cell != null && cell.i == data.TerrainI && cell.j == data.TerrainJ)
+                        handler.HideAndDeselect(ignoreTutorial: true);
+                }
                 Building building;
                 if (!TryResolveBuilding(data, out building) || building == null)
                 {
@@ -1633,6 +1648,9 @@ namespace DotAgeCoop.Sync
                     _log.Warning("[PipOrder] Client missing building " + data.TerrainI + "," + data.TerrainJ + " — retry");
                     return;
                 }
+
+                if (!rollback && !ApplyActionTarget(building, data))
+                    return;
 
                 if (rollback)
                 {
@@ -1706,6 +1724,8 @@ namespace DotAgeCoop.Sync
                     return;
                 }
 
+                if (data.ActionBuildingDefId != 0)
+                    logic.SetTargets(building.terrain, building, null, building);
                 PipOrderForce.Begin(data.WorkerUids);
                 try
                 {
@@ -2031,7 +2051,8 @@ namespace DotAgeCoop.Sync
                     if (!building.Activated)
                         building.Activate();
 
-                    if (building.ActionChoice != null)
+                    if (building.ActionChoice != null &&
+                        !(building.ActionChoice.action == action && building.ActionChoice.remainingTurns > 0))
                     {
                         ActionLogic actionLogic = building.ActionLogicFor(action);
                         int turnsRequired = 0;
@@ -2452,6 +2473,8 @@ namespace DotAgeCoop.Sync
             data.TerrainI = building.terrain.cell.i;
             data.TerrainJ = building.terrain.cell.j;
             data.BuildingDefId = building.definition != null ? building.definition.ID : 0;
+            if ((action == WorkAction.Upgrade || action == WorkAction.Task) && building.actionBuildingDef != null)
+                data.ActionBuildingDefId = building.actionBuildingDef.ID;
             if (fromSideAction)
                 data.Flags |= PipOrderFlags.FromSideAction;
             if (rollback)
@@ -2478,6 +2501,22 @@ namespace DotAgeCoop.Sync
                     uids.Add(w.UID);
             }
             data.WorkerUids = uids.ToArray();
+        }
+
+        private static bool ApplyActionTarget(Building building, PipOrderPayload data)
+        {
+            if (data.ActionBuildingDefId == 0)
+                return true;
+            var action = (WorkAction)data.WorkAction;
+            if (action != WorkAction.Upgrade && action != WorkAction.Task)
+                return false;
+            if (building.definition == null || building.definition.ID != data.BuildingDefId)
+                return false;
+            var target = Game.I.buildingsHandler.GetDefinitionByID(data.ActionBuildingDefId);
+            if (target == null)
+                return false;
+            building.actionBuildingDef = target;
+            return true;
         }
 
         private static bool TryResolveBuilding(PipOrderPayload data, out Building building)

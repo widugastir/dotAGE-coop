@@ -38,6 +38,9 @@ namespace DotAgeCoop.Sync
         private bool _localReady;
         private bool _allowExecute;
         private bool _executing;
+        private bool _passTurnObserved;
+        private float _tutorialRetryAt;
+        private int _gateGeneration;
 
         private bool _passTurnPastMidpoint;
         private int _readyCount;
@@ -323,10 +326,136 @@ namespace DotAgeCoop.Sync
             _session = session;
             _log = log;
             _session.MessageReceived += OnMessage;
+            _session.LobbyEnded += OnReturnedToMain;
+            _session.PeerLeft += OnPeerLeft;
+        }
+
+        private void OnPeerLeft(ulong id)
+        {
+            _readyPeers.Remove(id);
+            _morningDonePeers.Remove(id);
+            _rosterAckPeers.Remove(id);
+            if (!_session.HasCoopPartner)
+            {
+                ClearWaitingGate("partner-left");
+                return;
+            }
+            if (!_session.IsHost)
+                return;
+
+            _neededCount = _morningNeededCount = _session.CoopMemberCount;
+            _readyCount = _readyPeers.Count;
+            _morningReadyCount = _morningDonePeers.Count;
+            if (_rosterSyncing && _rosterAckPeers.Count >= _morningNeededCount)
+                HostFinishMorningUnlock();
+            else if (_localMorningDone && _morningReadyCount >= _morningNeededCount)
+                HostBeginMorningWorldSync();
+            else if (_localReady && _readyCount >= _neededCount)
+                HostExecute(_turnId);
+        }
+
+        // After CompletePassTurn the game runs DailyContextualTutorialFlow
+        // before our morning handshake. Its ForceShow calls wait for IsEnabled
+        // to clear, but player actions are gated until that handshake finishes.
+        private bool InLockedTurn()
+        {
+            return _session.Active && _session.HasCoopPartner &&
+                   (_blockWorldUntilMorningReady || _executing || _passTurnObserved) &&
+                   TutorialController.CONTEXTUAL_TUTORIAL_IN_GAME;
+        }
+
+        private static bool IsBlockedTask(TutorialTrigger trigger)
+        {
+            switch (trigger)
+            {
+                case TutorialTrigger.ResearchTree_Open:
+                case TutorialTrigger.ResearchTree_Choose:
+                case TutorialTrigger.ResearchTree_Roll:
+                case TutorialTrigger.ResearchTree_SelectTab:
+                case TutorialTrigger.Building_Activation:
+                case TutorialTrigger.Building_Deactivation:
+                case TutorialTrigger.Building_GrowthAction:
+                case TutorialTrigger.Building_SpecialEffectRemoval:
+                case TutorialTrigger.Building_OpenSideMenu:
+                case TutorialTrigger.Building_Type_Chosen_Research:
+                case TutorialTrigger.Building_Subtype_Chosen_Research:
+                case TutorialTrigger.Building_Chosen_Science:
+                case TutorialTrigger.Building_Placed:
+                case TutorialTrigger.Terrain_Select:
+                case TutorialTrigger.Pips_Free2:
+                case TutorialTrigger.Turn_Passing:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        internal bool ShouldStartTutorial(TutorialController controller, TutorialInstance instance)
+        {
+            if (instance == null || controller == null || !InLockedTurn() || controller.IsEnabled())
+                return true;
+
+            // These sections start with text and only later require an action.
+            // Suppress the presentation only. The caller still grants mechanics
+            // and hints, and records section completion through the normal path.
+            string key = string.IsNullOrEmpty(instance.key) ? instance.name : instance.key;
+            if (string.IsNullOrEmpty(key) || !key.StartsWith("tutorial_", StringComparison.Ordinal))
+                return true;
+            if (key != "tutorial_research_building" && key != "tutorial_build_type" &&
+                key != "tutorial_growth_intro1" && !IsBlockedTask(instance.tutorialTrigger))
+                return true;
+
+            _log.Msg("[Turn] Bypassed interactive morning tutorial " + key);
+            return false;
+        }
+
+        private void CheckBlockedTutorial()
+        {
+            if (!InLockedTurn() || Game.I == null || Game.I.IsCurrentlyLoading || Game.I.IsGeneratingGame ||
+                Time.unscaledTime < _tutorialRetryAt)
+                return;
+            var controller = Game.I.tutorialController;
+            if (controller == null || !controller.IsEnabled() || !controller.IsCurrentlyShowing() ||
+                controller.IsPaused)
+                return;
+
+            // Show() can also be reached directly from the previous step.
+            // Wait for ShowCO to install the action condition before clearing it.
+            var current = controller.CurrentTutorialInstance;
+            if (current == null || !current.enabled || current.completionFunction == null ||
+                !IsBlockedTask(current.tutorialTrigger))
+                return;
+            string key = string.IsNullOrEmpty(current.key) ? current.name : current.key;
+            if (string.IsNullOrEmpty(key) || !key.StartsWith("tutorial_", StringComparison.Ordinal))
+                return;
+
+            // Complete() alone could open another step whose target is inside
+            // the blocked menu. End only this section, retaining the user's
+            // tutorial preference. Never call the global ActionSkipTutorial.
+            var options = OConfig.Instance;
+            if (options == null)
+                return;
+            bool showTutorial = options.showTutorial;
+            try
+            {
+                _log.Msg("[Turn] Closing blocked tutorial section " + key + " (" + current.tutorialTrigger + ")");
+                controller.SkipTutorial(endSection: true);
+            }
+            catch (Exception ex)
+            {
+                // Let the rest of the network tick run if the UI is being rebuilt.
+                _tutorialRetryAt = Time.unscaledTime + 1f;
+                _log.Warning("[Turn] Could not close tutorial " + key + ": " + ex.Message);
+            }
+            finally
+            {
+                options.showTutorial = showTutorial;
+            }
         }
 
         public void Tick()
         {
+            CheckBlockedTutorial();
             BlocksPlayInput = HardBlockGameMouse;
             TryClearStaleMorningLock();
             RefreshPassTurnButtonInteractable();
@@ -512,6 +641,9 @@ namespace DotAgeCoop.Sync
 
         public void ClearWaitingGate(string reason)
         {
+            _gateGeneration++;
+            _tutorialRetryAt = 0f;
+            _passTurnObserved = false;
             ResetGate();
             ResetMorningGate();
             _blockWorldUntilMorningReady = false;
@@ -583,7 +715,7 @@ namespace DotAgeCoop.Sync
         {
             if (!_session.Active || !_session.HasCoopPartner)
                 return;
-            if (_morningUnlocked && !_blockWorldUntilMorningReady)
+            if (!_blockWorldUntilMorningReady || _passTurnObserved)
                 return;
             if (_waitingForMorningPeers || _rosterSyncing || _executing || _localReady)
                 return;
@@ -656,7 +788,7 @@ namespace DotAgeCoop.Sync
 
         public void OnLocalPassTurnMidpoint()
         {
-            if (!_session.Active)
+            if (!_session.Active || !_session.HasCoopPartner)
             {
                 ResetGate();
                 return;
@@ -696,6 +828,13 @@ namespace DotAgeCoop.Sync
 
         public IEnumerator WrapPassTurnCoroutine(IEnumerator original)
         {
+            // The game's time phase can lag behind PassTurnCO during a cutscene.
+            _passTurnObserved = true;
+            return RunPassTurn(original, _gateGeneration);
+        }
+
+        private IEnumerator RunPassTurn(IEnumerator original, int generation)
+        {
             if (original != null)
             {
                 while (true)
@@ -719,14 +858,20 @@ namespace DotAgeCoop.Sync
                 }
             }
 
-            if (!_session.Active || !_session.HasCoopPartner)
+            if (generation != _gateGeneration || !_session.Active || !_session.HasCoopPartner)
                 yield break;
 
-            yield return WaitForMorningPeersCO();
+            yield return WaitForMorningPeersCO(generation);
         }
 
-        private IEnumerator WaitForMorningPeersCO()
+        private IEnumerator WaitForMorningPeersCO(int generation)
         {
+            if (generation != _gateGeneration || !_session.Active || !_session.HasCoopPartner)
+                yield break;
+            // Stay observed until this iterator actually starts. Otherwise a
+            // Tick between the two iterators can clear the lock as stale and
+            // skip sending PeerDone, stranding the other player at 1/2.
+            _passTurnObserved = false;
             string morningId = "morning_" + SafeCurrentDay();
 
             if (_morningUnlocked)
@@ -743,6 +888,8 @@ namespace DotAgeCoop.Sync
 
             _waitingForMorningPeers = true;
             _rosterSyncing = false;
+            if (_morningId != morningId)
+                _morningDonePeers.Clear();
             _morningId = morningId;
             _morningNeededCount = Math.Max(1, _session.CoopMemberCount);
             _morningReadyCount = Math.Max(1, _morningDonePeers.Count);
@@ -768,8 +915,11 @@ namespace DotAgeCoop.Sync
                 _session.SendToHost(CoopMessageType.PassTurnPeerDone, CoopProtocol.StringPayload(_morningId));
             }
 
-            while (!_morningUnlocked)
+            while (generation == _gateGeneration && _waitingForMorningPeers && !_morningUnlocked &&
+                   _session.Active && _session.HasCoopPartner)
                 yield return null;
+            if (generation != _gateGeneration || !_morningUnlocked)
+                yield break;
 
             _log.Msg("[Turn] Morning barrier released — day play unlocked");
         }
@@ -966,11 +1116,13 @@ namespace DotAgeCoop.Sync
                     {
                         if (status.StepId.StartsWith("morning_", StringComparison.Ordinal))
                         {
+                            if (IgnoreMorningPacket(status.StepId))
+                                return;
                             _morningId = status.StepId;
                             _morningReadyCount = status.ReadyCount;
                             _morningNeededCount = Math.Max(1, status.NeededCount);
 
-                            if (_localMorningDone || _morningUnlocked)
+                            if (_localMorningDone)
                                 _waitingForMorningPeers = true;
 
                             TryCatchUpFromMorningId(status.StepId);
@@ -990,6 +1142,8 @@ namespace DotAgeCoop.Sync
                         }
                         else
                         {
+                            if (_executing || status.StepId != CurrentTurnId())
+                                return;
                             _turnId = status.StepId;
                             _readyCount = status.ReadyCount;
                             _neededCount = Math.Max(1, status.NeededCount);
@@ -1007,7 +1161,9 @@ namespace DotAgeCoop.Sync
                     break;
 
                 case CoopMessageType.PassTurnStarted:
-                    ApplyExecute(CoopProtocol.ReadString(payload));
+                    string turn = CoopProtocol.ReadString(payload);
+                    if (turn == CurrentTurnId() && !_blockWorldUntilMorningReady)
+                        ApplyExecute(turn);
                     break;
 
                 case CoopMessageType.PassTurnPeerDone:
@@ -1027,7 +1183,9 @@ namespace DotAgeCoop.Sync
                     break;
 
                 case CoopMessageType.PassTurnMorningAllReady:
-                    ApplyMorningUnlocked(CoopProtocol.ReadString(payload));
+                    string unlock = CoopProtocol.ReadString(payload);
+                    if (!IgnoreMorningPacket(unlock))
+                        ApplyMorningUnlocked(unlock);
                     break;
 
                 case CoopMessageType.PassTurnCompleted:
@@ -1049,29 +1207,9 @@ namespace DotAgeCoop.Sync
             if (_morningUnlocked)
                 return;
 
-            if (!string.IsNullOrEmpty(morningId) && morningId.StartsWith("morning_", StringComparison.Ordinal))
-            {
-                if (string.IsNullOrEmpty(_morningId) || !_morningId.StartsWith("morning_", StringComparison.Ordinal))
-                {
-                    _morningId = morningId;
-                }
-                else if (!string.Equals(_morningId, morningId, StringComparison.Ordinal))
-                {
-
-                    int curDay = ParseMorningDay(_morningId);
-                    int incomingDay = ParseMorningDay(morningId);
-                    if (incomingDay >= curDay)
-                    {
-                        _log.Msg("[Turn] Morning id migrate " + _morningId + " → " + morningId);
-                        _morningId = morningId;
-                    }
-                    else
-                    {
-                        _log.Msg("[Turn] Accepting PeerDone id " + morningId +
-                                 " (keeping " + _morningId + ")");
-                    }
-                }
-            }
+            if (IgnoreMorningPacket(morningId) || _morningWorldSyncStarted)
+                return;
+            _morningId = morningId;
 
             if (peerId == 0)
             {
@@ -1100,6 +1238,19 @@ namespace DotAgeCoop.Sync
                 HostBeginMorningWorldSync();
         }
 
+        private bool IgnoreMorningPacket(string morningId)
+        {
+            if (_morningUnlocked || !_blockWorldUntilMorningReady)
+                return true;
+            if (!string.IsNullOrEmpty(_morningId))
+                return _morningId != morningId;
+            // A faster peer may finish the next morning before our midpoint.
+            int day = ParseMorningDay(morningId);
+            int local = SafeCurrentDayInt();
+            return day < local || day > local + 1 ||
+                   (!_passTurnPastMidpoint && _executing && day == local);
+        }
+
         private static int ParseMorningDay(string morningId)
         {
             if (string.IsNullOrEmpty(morningId) || !morningId.StartsWith("morning_", StringComparison.Ordinal))
@@ -1120,8 +1271,9 @@ namespace DotAgeCoop.Sync
                 return;
             }
 
-            if (!string.IsNullOrEmpty(morningId))
-                _morningId = morningId;
+            if (IgnoreMorningPacket(morningId))
+                return;
+            _morningId = morningId;
 
             TryCatchUpFromMorningId(morningId);
 
@@ -1156,31 +1308,9 @@ namespace DotAgeCoop.Sync
             if (!_session.IsHost)
                 return;
 
-            if (!_rosterSyncing && !_morningUnlocked)
-            {
-
-                if (string.IsNullOrEmpty(_morningId) && !string.IsNullOrEmpty(morningId))
-                    _morningId = morningId;
-            }
-
-            if (!string.IsNullOrEmpty(morningId) &&
-                !string.IsNullOrEmpty(_morningId) &&
-                !string.Equals(_morningId, morningId, StringComparison.Ordinal))
-            {
-
-                int curDay = ParseMorningDay(_morningId);
-                int incomingDay = ParseMorningDay(morningId);
-                if (incomingDay >= curDay)
-                {
-                    _log.Msg("[Turn] Roster ACK id migrate " + _morningId + " → " + morningId);
-                    _morningId = morningId;
-                }
-                else
-                {
-                    _log.Msg("[Turn] Accepting Roster ACK id " + morningId +
-                             " (keeping " + _morningId + ")");
-                }
-            }
+            if (!_rosterSyncing || _morningUnlocked || !_morningWorldSyncStarted ||
+                peerId == 0 || string.IsNullOrEmpty(morningId) || morningId != _morningId)
+                return;
 
             _rosterAckPeers.Add(peerId);
             int needed = Math.Max(1, _session.CoopMemberCount);
@@ -1277,8 +1407,8 @@ namespace DotAgeCoop.Sync
 
         private void MarkReady(ulong peerId, string turnId)
         {
-            if (string.IsNullOrEmpty(turnId))
-                turnId = CurrentTurnId();
+            if (peerId == 0 || _executing || _blockWorldUntilMorningReady || turnId != CurrentTurnId())
+                return;
 
             if (_turnId != turnId)
             {
@@ -1298,7 +1428,7 @@ namespace DotAgeCoop.Sync
             byte[] statusPayload = CoopProtocol.PackDialogueReadyStatus(turnId, ready, needed);
             _session.Broadcast(CoopMessageType.PassTurnReadyStatus, statusPayload);
 
-            if (ready >= needed)
+            if (_localReady && ready >= needed)
                 HostExecute(turnId);
         }
 
@@ -1318,6 +1448,8 @@ namespace DotAgeCoop.Sync
                 return;
 
             _executing = true;
+            _passTurnObserved = false;
+            _morningId = string.Empty;
             _localReady = false;
 
             _waitingForMorningPeers = false;
@@ -1375,7 +1507,7 @@ namespace DotAgeCoop.Sync
             if (!_executing)
                 yield break;
 
-            if (IsPassTurnRunning())
+            if (_passTurnObserved || IsPassTurnRunning())
                 yield break;
 
             _log.Warning("[Turn] PassTurn still not running after execute — one deferred retry");
@@ -1399,7 +1531,7 @@ namespace DotAgeCoop.Sync
             yield return null;
             yield return null;
 
-            if (_executing && !IsPassTurnRunning())
+            if (_executing && !_passTurnObserved && !IsPassTurnRunning())
             {
                 _log.Error("[Turn] PassTurn failed to start — releasing false morning lock");
                 ResetGate();
@@ -1498,7 +1630,7 @@ namespace DotAgeCoop.Sync
 
                 bool playAfter = false;
                 try { playAfter = game.IsPlayTime(); } catch { }
-                if (playAfter && SafeCurrentDayInt() == dayBefore &&
+                if (!_passTurnObserved && playAfter && SafeCurrentDayInt() == dayBefore &&
                     game.passTurnController != null)
                 {
                     MelonLogger.Warning("[DotAgeCoop] GoToNextDay no-op — forcing PassTurn");
@@ -1596,7 +1728,9 @@ namespace DotAgeCoop.Sync
                 else if (phase == TurnPhase.MorningLocal)
                     text = "Morning…";
                 else
-                    text = "Morning: " + ReadyCount + "/" + NeededCount;
+                    text = _localMorningDone
+                        ? "Waiting for players to finish the morning (" + ReadyCount + "/" + NeededCount + ")"
+                        : "Finishing morning events…";
                 style.alignment = TextAnchor.MiddleRight;
                 style.fontSize = 16;
                 float pad = 12f;

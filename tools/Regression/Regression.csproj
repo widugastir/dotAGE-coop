@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Mod>../../src/DotAgeCoop.Mod</Mod>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Mod)/Net/DaytimeState.cs;$(Mod)/Sync/DaytimeSync.cs" />
+    <Compile Include="$(Mod)/Sync/BuildingSyncRules.cs;$(Mod)/Sync/BuildingRecovery.cs" />
+    <Compile Include="$(Mod)/Net/CoopProtocol.cs;$(Mod)/Net/CoopSession.cs" />
+    <Compile Include="$(Mod)/Lobby/LocalLobbyService.cs;$(Mod)/Hooks/LobbyInputBlockPatches.cs" />
+    <Compile Include="$(Mod)/Hooks/DialogueSyncPatches.cs" />
+    <Compile Include="$(Mod)/Sync/DialogueSyncService.cs;$(Mod)/Sync/LoadSyncService.cs;$(Mod)/Sync/TurnSyncService.cs" />
+  </ItemGroup>
+</Project>
